@@ -87,6 +87,9 @@ import { parseAmount, compensationCurrency } from './providers/_salary-text.mjs'
 import { ROLE_STOPWORDS, BASELINE_TOKENS, normalizeTitle } from './role-matcher.mjs';
 import { flagValue, hasFlag, validateFlags } from './lib/cli-flags.mjs';
 import { isMainModule } from './lib/is-main-module.mjs';
+import { LEGAL_SUFFIXES } from './tracker-utils.mjs';
+
+const LEGAL_FORM_WORDS = new Set(LEGAL_SUFFIXES);
 
 // ── Weights and threshold ────────────────────────────────────────────
 //
@@ -588,6 +591,12 @@ function titlesOverlapAsPhrase(jd, target) {
   const SRE_LEADERSHIP_RE = /\b(?:director|manager|head|vp|chief)\b/;
   const contained = (outer, inner) => {
     if (inner !== ' sre ') return outer.includes(inner);
+    // An explicit "sre engineer" phrase mid-title is still the full occupation,
+    // not a bare ending: "Site Reliability Engineer (Remote)" matches the
+    // spelled-out target. The leadership exclusion applies to it too: "Manager,
+    // Site Reliability Engineer (Remote)" manages the discipline, so it stays at
+    // the token tier like "SRE Manager".
+    if (outer.includes(' sre engineer ') && !SRE_LEADERSHIP_RE.test(outer)) return true;
     return outer.endsWith(inner) && !SRE_LEADERSHIP_RE.test(outer.slice(0, -inner.length));
   };
   if (contained(jdText, targetText)) return true;
@@ -1596,14 +1605,48 @@ export function parsePriorityOverrides(briefText) {
     if (PRIORITY_HEADING_RE.test(line)) { inSection = true; continue; }
     if (inSection && /^\s*#{1,6}\s/.test(line)) break;
     if (!inSection) continue;
-    const bullet = /^\s*[-*•]\s*(.+?)\s*$/.exec(line);
+    // "-", "*", "+", "•" and numbered ("1." / "1)") bullets all start an entry.
+    const bullet = /^\s*(?:[-*+•]\s*|\d{1,3}[.)]\s+)(.+?)\s*$/.exec(line);
     if (!bullet) continue;
     // A placeholder the user never filled in.
     if (bullet[1].includes('{')) continue;
-    const company = bullet[1].split(/\s+[—–-]\s+/)[0].trim();
-    if (company) out.push(company);
+    // The reason follows a spaced dash, an em dash or a colon ("Acme: warm
+    // intro"). A plain hyphen inside a name ("Ex-Corp") is not a separator.
+    const company = bullet[1].split(/\s+[—–-]\s+|\s*—\s*|:\s+/)[0].trim();
+    // A company name has at least one letter ("3M" yes, "42" or a rule "---" no).
+    if (company && /\p{L}/u.test(company)) out.push(company);
   }
   return out;
+}
+
+/**
+ * Drop trailing legal-form words ("inc", "gmbh", "ltd", "B.V.") from a company
+ * name, folded for comparison. Works on the raw text so punctuation can tell a
+ * dotted form ("B.V.", "P.L.C.", "B. V.") from plain letters ("Team A B" keeps
+ * its "A B"), removes forms until none is left ("Acme Inc B.V." becomes
+ * "acme"), and always keeps at least one word ("X B.V." stays "x").
+ */
+function stripLegalForm(value) {
+  const tokens = String(value ?? '').split(/[\s,]+/u).filter(Boolean);
+  const letters = (t) => foldForCompare(t).replace(/ /g, '');
+  const DOTTED = /^\p{L}(?:\.\p{L})+\.?$/u;
+  for (;;) {
+    if (tokens.length < 2) break;
+    const last = tokens[tokens.length - 1];
+    // "B.V." / "P.L.C." as one token.
+    if (DOTTED.test(last) && LEGAL_FORM_WORDS.has(letters(last))) { tokens.pop(); continue; }
+    // "B. V." / "S. A." as separate one-letter dotted tokens.
+    let start = tokens.length;
+    while (start > 0 && /^\p{L}\.$/u.test(tokens[start - 1])) start--;
+    if (start < tokens.length - 1 && start >= 1 && LEGAL_FORM_WORDS.has(tokens.slice(start).map(letters).join(''))) {
+      tokens.length = start;
+      continue;
+    }
+    // "Inc", "GmbH", "Ltd." as a plain word.
+    if (LEGAL_FORM_WORDS.has(foldForCompare(last))) { tokens.pop(); continue; }
+    break;
+  }
+  return foldForCompare(tokens.join(' '));
 }
 
 /**
@@ -1622,10 +1665,17 @@ export function matchPriorityOverride(company, overrides) {
   const folded = foldForCompare(company);
   if (!folded) return null;
   const padded = ` ${folded} `;
+  // The same names without a trailing legal form: "Acme" on the list and
+  // "Acme Inc" on the posting (or the reverse) are one employer.
+  const bare = stripLegalForm(company);
   for (const entry of overrides ?? []) {
     const entryFolded = foldForCompare(entry);
     if (!entryFolded) continue;
     if (entryFolded === folded || padded.includes(` ${entryFolded} `)) return entry;
+    // Once legal forms are stripped the names compare for equality only:
+    // "Acme Labs" must not match an "Acme Inc" entry it merely contains.
+    const entryBare = stripLegalForm(entry);
+    if (entryBare === bare) return entry;
   }
   return null;
 }
