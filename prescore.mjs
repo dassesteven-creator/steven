@@ -87,6 +87,9 @@ import { parseAmount, compensationCurrency } from './providers/_salary-text.mjs'
 import { ROLE_STOPWORDS, BASELINE_TOKENS, normalizeTitle } from './role-matcher.mjs';
 import { flagValue, hasFlag, validateFlags } from './lib/cli-flags.mjs';
 import { isMainModule } from './lib/is-main-module.mjs';
+import { LEGAL_SUFFIXES } from './tracker-utils.mjs';
+
+const LEGAL_FORM_WORDS = new Set(LEGAL_SUFFIXES);
 
 // ── Weights and threshold ────────────────────────────────────────────
 //
@@ -246,6 +249,9 @@ export function foldForCompare(value) {
 export function normalizeRoleTitle(title) {
   let text = foldForCompare(title);
   if (!text) return { text: '', tokens: [] };
+  // A plural occupation noun compares as its singular ("Platform Engineers" is
+  // the "Platform Engineer" target). Display text is never rewritten.
+  text = text.replace(/\b(engineer|developer|programmer|architect|scientist)s\b/g, '$1');
 
   for (const [from, to] of TITLE_ALIASES) {
     text = ` ${text} `.split(` ${from} `).join(` ${to} `).trim();
@@ -286,7 +292,7 @@ const MD_HEADING_RE = /^\s*#{1,6}\s+(.+?)\s*#*\s*$/;
  * detection into a search for the most flattering reading of the posting, which
  * is the one thing a gate must never do.
  */
-const ROLE_NOUN_RE = /\b(?:engineer|engineering|developer|programmer|architect|scientist|analyst|designer|manager|director|lead|head|principal|specialist|consultant|coordinator|administrator|technician|researcher|officer|representative|associate|assistant|intern|apprentice|nurse|physician|surgeon|dentist|pharmacist|practitioner|therapist|counselor|teacher|professor|driver|chef|cook|cashier|barista|accountant|bookkeeper|paralegal|attorney|lawyer|receptionist|janitor|electrician|plumber|welder|carpenter|mechanic|machinist|recruiter|writer|editor|marketer|strategist|advisor|auditor|controller|supervisor|operator|clerk|steward|guard|agent|sre|swe)\b/i;
+const ROLE_NOUN_RE = /\b(?:(?:engineer|engineering|developer|programmer|architect|scientist|analyst|designer|manager|director|lead|head|principal|specialist|consultant|coordinator|administrator|technician|researcher|officer|representative|associate|assistant|intern|apprentice|nurse|physician|surgeon|dentist|pharmacist|practitioner|therapist|counselor|teacher|professor|driver|chef|cook|cashier|barista|accountant|bookkeeper|paralegal|attorney|lawyer|receptionist|janitor|electrician|plumber|welder|carpenter|mechanic|machinist|recruiter|writer|editor|marketer|strategist|advisor|auditor|controller|supervisor|operator|clerk|steward|guard|agent|sre|swe|waiter)s?|waitress(?:es)?|notar(?:y|ies))\b/i;
 
 /** Headings that structure a posting rather than name the job. */
 const SECTION_HEADING_RE = /^\s*(?:about|overview|summary|benefits?|perks?|compensation|salary|requirements?|qualifications?|responsibilities|what\s+we|what\s+you|who\s+we|who\s+you|why\s+|our\s+|the\s+team|the\s+role|how\s+we|how\s+to\s+apply|to\s+apply|equal\s+opportunity|job\s+description|role\s+description)\b/i;
@@ -299,7 +305,11 @@ const SECTION_HEADING_RE = /^\s*(?:about|overview|summary|benefits?|perks?|compe
  * reject that title outright. The fallback has no such risk, because it never
  * runs while a title-shaped heading exists.
  */
-const POSTING_METADATA_HEADING_RE = /^\s*(?:location|department|employment\s+type|job\s+type|seniority(?:\s+level)?|reports\s+to|start\s+date|contract\s+type|work\s+arrangement|schedule)\b/i;
+// Salary/compensation/benefits/perks label lines are metadata too: left out,
+// one above the Title: label closed the preamble scan and the labelled title
+// was never read — the residual first-line fallback then returned the salary
+// line itself as the title. Same four words SECTION_HEADING_RE lists.
+const POSTING_METADATA_HEADING_RE = /^\s*(?:location|department|employment\s+type|job\s+type|seniority(?:\s+level)?|reports\s+to|start\s+date|contract\s+type|work\s+arrangement|schedule|benefits?|perks?|compensation|salary)\b/i;
 // These values describe how the job is worked, not its occupation.
 const WORK_ARRANGEMENT_VALUE_RE = /^(?:(?:fully|100%)\s+)?(?:remote|hybrid|on[- ]?site|full[- ]?time|part[- ]?time|contract|permanent|temporary)$/i;
 const GLOBAL_LOCATION_VALUE_RE = /^(?:worldwide|anywhere)$/i;
@@ -319,9 +329,14 @@ const MAX_TITLE_WORDS = 12;
  */
 const isTitleLength = (line) => line.trim().split(/\s+/).length <= MAX_TITLE_WORDS;
 
+// "Hiring Manager(s)" heads a note about who is hiring, never the role
+// itself; a real manager title says what is managed ("Engineering Managers").
+const HIRING_MANAGER_HEADING_RE = /^(?:(?:our|the)\s+)?hiring\s+managers?$/i;
+
 function looksLikeTitle(line) {
   return isTitleLength(line)
     && !SECTION_HEADING_RE.test(line)
+    && !HIRING_MANAGER_HEADING_RE.test(line.trim())
     && ROLE_NOUN_RE.test(line);
 }
 
@@ -588,7 +603,11 @@ function titlesOverlapAsPhrase(jd, target) {
   const SRE_LEADERSHIP_RE = /\b(?:director|manager|head|vp|chief)\b/;
   const contained = (outer, inner) => {
     if (inner !== ' sre ') return outer.includes(inner);
-    return outer.endsWith(inner) && !SRE_LEADERSHIP_RE.test(outer.slice(0, -inner.length));
+    // The leadership exclusion applies to the explicit occupation phrase too:
+    // "SRE Engineer Manager" contains "sre engineer" but manages the
+    // discipline, so it scores at the token tier like "SRE Manager".
+    return (outer.includes(' sre engineer ') && !SRE_LEADERSHIP_RE.test(outer))
+      || (outer.endsWith(inner) && !SRE_LEADERSHIP_RE.test(outer.slice(0, -inner.length)));
   };
   if (contained(jdText, targetText)) return true;
   // A canonical bare "sre" (either spelling) is specific enough on its own:
@@ -793,7 +812,7 @@ export const NON_SOFTWARE_TITLE_TERMS = Object.freeze([
  * Entry Clerk", "Security Guard"), and letting them bypass the denylist would
  * hand the sales and guard postings a free pass past it.
  */
-const TECH_ROLE_RE = /\b(?:engineer|engineering|developer|programmer|architect|scientist|devops|sre|sdet|mlops)\b/i;
+const TECH_ROLE_RE = /\b(?:(?:engineer|developer|programmer|architect|scientist)s?|engineering|(?:devops|sre|swe|sdet|mlops)s?)\b/i;
 
 /**
  * Classify the posting as software-adjacent or clearly not, from the title.
@@ -809,18 +828,65 @@ export function scoreDomain(title) {
   if (!title) {
     return { score: UNKNOWN_SCORE, evidence: 'no title to classify', unknown: true };
   }
-  if (TECH_ROLE_RE.test(title)) {
-    return { score: 5, evidence: 'title names a software/data occupation', unknown: false };
-  }
-  const { text } = normalizeRoleTitle(title);
-  for (const term of NON_SOFTWARE_TITLE_TERMS) {
-    if (text.includes(` ${term} `)) {
-      return {
-        score: 1,
-        evidence: `title names a non-software occupation ("${term}")`,
-        unknown: false,
-      };
+  const findTerm = (padded) => {
+    for (const term of NON_SOFTWARE_TITLE_TERMS) {
+      const forms = [` ${term} `, ` ${term}s `, ` ${term}es `];
+      if (term.endsWith('y')) forms.push(` ${term.slice(0, -1)}ies `);
+      if (forms.some((f) => padded.includes(f))) return term;
     }
+    return null;
+  };
+  const { text } = normalizeRoleTitle(title);
+  const nonSoftwareTerm = findTerm(text);
+  if (TECH_ROLE_RE.test(title)) {
+    // A denylisted occupation enumerated alongside the generic "engineer(s)",
+    // in either order and with qualifiers, is a trade posting, not a software
+    // one ("HVAC Technician and Engineers", "Engineers and HVAC Technician",
+    // "HVAC Technician and Electrical Engineers"). A modifier stays software
+    // ("Nurse Scheduling Platform Engineer"), and so does a title with no
+    // denylisted occupation at all ("Platform Engineers").
+    // Only a top-level conjunction enumerates occupations: inside a bracketed
+    // modifier ("Software Engineer (Nurse and Engineer Scheduling)") it does
+    // not, so both the occupation and the conjunction are read with bracketed
+    // text removed, and stripping a modifier never creates a pairing.
+    const bare = bracketText(title);
+    // An enumeration pairs a generic "engineer(s)" role with a denylisted
+    // occupation as separate list items, in either order, of any length, with
+    // commas, "&", "/" or "and" between them ("Nurses, Plumbers and
+    // Engineers", "Notaries and Engineers", "Engineers and HVAC Technician").
+    // One item that contains both is a modified role, not a list ("Nurse
+    // Scheduling Platform Engineer"), and anything after a preposition is a
+    // domain phrase, not an item ("Architect for Nurse Scheduling").
+    // The domain boundary comes first: "Software Engineer for Hospitals and
+    // Nurses" is one role for a domain, so its "and" is inside the domain
+    // phrase and never splits the role into items.
+    const items = bare.split(/\b(?:for|of|in|to|at|on|with)\b/i)[0]
+      .split(/\s*(?:\band\b|[,&/])\s*/i)
+      .map((item) => item.trim())
+      .filter((item) => item !== '');
+    // Fold each item the way occupations fold ("HVAC-Technician", double
+    // spaces): the padded forms only match one consistent spelling.
+    const engineerItem = (item) => /^(?:[\w-]+\s+){0,3}engineers?$/.test(foldForCompare(item));
+    const tradeItem = (item) => {
+      const padded = ` ${foldForCompare(item)} `;
+      return NON_SOFTWARE_TITLE_TERMS.some((term) => {
+        const forms = [` ${term} `, ` ${term}s `, ` ${term}es `];
+        if (term.endsWith('y')) forms.push(` ${term.slice(0, -1)}ies `);
+        return forms.some((f) => padded.includes(f));
+      });
+    };
+    const tradeAlongside = items.some((item) => engineerItem(item) && !tradeItem(item))
+      && items.some((item) => tradeItem(item) && !engineerItem(item));
+    if (!tradeAlongside) {
+      return { score: 5, evidence: 'title names a software/data occupation', unknown: false };
+    }
+  }
+  if (nonSoftwareTerm !== null) {
+    return {
+      score: 1,
+      evidence: `title names a non-software occupation ("${nonSoftwareTerm}")`,
+      unknown: false,
+    };
   }
   return { score: UNKNOWN_SCORE, evidence: 'title names no non-software occupation', unknown: false };
 }
@@ -1596,14 +1662,37 @@ export function parsePriorityOverrides(briefText) {
     if (PRIORITY_HEADING_RE.test(line)) { inSection = true; continue; }
     if (inSection && /^\s*#{1,6}\s/.test(line)) break;
     if (!inSection) continue;
-    const bullet = /^\s*[-*•]\s*(.+?)\s*$/.exec(line);
+    // "-", "*", "+", "•" and numbered ("1." / "1)") bullets all start an entry.
+    const bullet = /^\s*(?:[-*+•]\s*|\d{1,3}[.)]\s+)(.+?)\s*$/.exec(line);
     if (!bullet) continue;
     // A placeholder the user never filled in.
     if (bullet[1].includes('{')) continue;
-    const company = bullet[1].split(/\s+[—–-]\s+/)[0].trim();
-    if (company) out.push(company);
+    // The reason follows a spaced dash, an em dash or a colon ("Acme: warm
+    // intro"). A plain hyphen inside a name ("Ex-Corp") is not a separator.
+    const company = bullet[1].split(/\s+[—–-]\s+|\s*—\s*|:\s+/)[0].trim();
+    // A company name has at least one letter ("3M" yes, "42" or a rule "---" no).
+    if (company && /\p{L}/u.test(company)) out.push(company);
   }
   return out;
+}
+
+/** Drop trailing legal-form words ("inc", "gmbh", "ltd"), keeping at least one word. */
+function stripLegalForm(folded) {
+  const words = folded.split(' ');
+  while (words.length > 1 && LEGAL_FORM_WORDS.has(words[words.length - 1])) words.pop();
+  // A dotted legal form ("B.V.", "P.L.C.") folds to single-letter words: pop
+  // a trailing run of them when their concatenation is a legal form, still
+  // keeping at least one word ("Acme Labs" has no such run and is untouched).
+  let start = words.length;
+  while (start > 0 && words[start - 1].length === 1) start--;
+  // Try the longest trailing run first, then one word shorter at a time: an
+  // all-single-letter company ("H&M B.V." folds to "h m b v") still strips
+  // its legal form ("bv") without losing a name word.
+  for (let i = Math.max(start, 1); i <= words.length - 2; i++) {
+    const run = words.slice(i).join('');
+    if (run.length > 1 && LEGAL_FORM_WORDS.has(run)) { words.length = i; break; }
+  }
+  return words.join(' ');
 }
 
 /**
@@ -1622,10 +1711,17 @@ export function matchPriorityOverride(company, overrides) {
   const folded = foldForCompare(company);
   if (!folded) return null;
   const padded = ` ${folded} `;
+  // The same names without a trailing legal form: "Acme" on the list and
+  // "Acme Inc" on the posting (or the reverse) are one employer.
+  const bare = stripLegalForm(folded);
   for (const entry of overrides ?? []) {
     const entryFolded = foldForCompare(entry);
     if (!entryFolded) continue;
     if (entryFolded === folded || padded.includes(` ${entryFolded} `)) return entry;
+    // Once legal forms are stripped the names compare for equality only:
+    // "Acme Labs" must not match an "Acme Inc" entry it merely contains.
+    const entryBare = stripLegalForm(entryFolded);
+    if (entryBare === bare) return entry;
   }
   return null;
 }
